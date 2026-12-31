@@ -44,6 +44,7 @@ DATA_DIR = "/app/data" if os.path.exists("/app/data") else "."
 KEYS_FILE = os.path.join(DATA_DIR, "keys_database.json")
 SUBS_FILE = os.path.join(DATA_DIR, "subscriptions_database.json")
 USERS_FILE = os.path.join(DATA_DIR, "users_database.json") # 🟢 Archivo para guardar usuarios de difusión
+CLAIMED_USERS_FILE = os.path.join(DATA_DIR, "claimed_users_database.json") # 🟢 Candado: 1 key por usuario
 LOCAL_VIDEO_PATH = "banner.mp4" 
 
 # PEGA AQUÍ EL file_id QUE TELEGRAM TE DE AL INICIAR PARA MÁXIMA VELOCIDAD
@@ -101,8 +102,24 @@ def save_users(users_list):
     with open(USERS_FILE, "w", encoding="utf-8") as f:
         json.dump(users_list, f, indent=4, ensure_ascii=False)
 
+def load_claimed_users():
+    if not os.path.exists(CLAIMED_USERS_FILE):
+        return {}
+    try:
+        with open(CLAIMED_USERS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+            return {int(k): v for k, v in raw.items()}
+    except Exception:
+        return {}
+
+def save_claimed_users(claimed_dict):
+    raw = {str(k): v for k, v in claimed_dict.items()}
+    with open(CLAIMED_USERS_FILE, "w", encoding="utf-8") as f:
+        json.dump(raw, f, indent=4, ensure_ascii=False)
+
 user_active_subscriptions = load_subscriptions()
 registered_users = set(load_users())
+claimed_users_db = load_claimed_users()
 
 def generate_batch_keys(amount: int, days: int) -> list:
     keys_db = load_keys()
@@ -504,7 +521,44 @@ async def cmd_difusion(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 # =====================================================================
-# COMANDO /claim (Canjear Key de Acceso con Reporte al Canal)
+# COMANDO /stats (Panel rápido de administración)
+# =====================================================================
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id != ADMIN_USER_ID:
+        return
+
+    now = datetime.now()
+    total_users = len(set(load_users()) | known_users)
+    active_vip = sum(1 for exp in user_active_subscriptions.values() if exp > now)
+
+    keys_db = load_keys()
+    keys_free = sum(1 for data in keys_db.values() if not data.get("used", False))
+    keys_used = sum(1 for data in keys_db.values() if data.get("used", False))
+
+    accounts_db = load_accounts_db()
+    total_slots = 0
+    total_accounts = 0
+    for accs in accounts_db.values():
+        total_accounts += len(accs)
+        for acc in accs:
+            total_slots += 2 if isinstance(acc, str) else acc.get("slots_left", 2)
+
+    claimed_count = len(claimed_users_db)
+
+    stats_text = (
+        f"{POPCORN_EMOJI} <b>PANEL RÁPIDO — TEAM NEXUS</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"👥 <b>Usuarios registrados:</b> <code>{total_users}</code>\n"
+        f"🌟 <b>VIP activos:</b> <code>{active_vip}</code>\n"
+        f"🎟️ <b>Usuarios con key canjeada:</b> <code>{claimed_count}</code>\n\n"
+        f"🔑 <b>Keys libres:</b> <code>{keys_free}</code> | <b>Usadas:</b> <code>{keys_used}</code>\n"
+        f"📦 <b>Stock cuentas:</b> <code>{total_accounts}</code> (<b>{total_slots}</b> slots)"
+    )
+    await update.message.reply_text(stats_text, parse_mode="HTML")
+
+# =====================================================================
+# COMANDO /claim (Canjear Key de Acceso - Máximo 1 por usuario)
 # =====================================================================
 async def claim_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -512,6 +566,15 @@ async def claim_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     username = user.username or user.first_name
     full_name = html.escape(user.full_name)
     user_mention = f"@{user.username}" if user.username else "Sin username"
+
+    if user_id != ADMIN_USER_ID and user_id in claimed_users_db:
+        prev_key = html.escape(str(claimed_users_db[user_id].get("key", "N/A")))
+        await update.message.reply_text(
+            f'{RESTRICTED_EMOJI} <b>Solo puedes canjear una key por cuenta.</b>\n'
+            f'Ya utilizaste <code>{prev_key}</code>. Si necesitas otro acceso, pide a soporte o compra VIP.',
+            parse_mode="HTML"
+        )
+        return
 
     args = context.args
     if not args:
@@ -540,13 +603,18 @@ async def claim_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Marcar key como usada
+    # Marcar key como usada y registrar candado de 1 key por usuario
     days_granted = key_data.get("days", 10)
+    used_at_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     key_data["used"] = True
     key_data["used_by"] = username
     key_data["used_by_id"] = user_id
-    key_data["used_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    key_data["used_at"] = used_at_str
     save_keys(keys_db)
+
+    if user_id != ADMIN_USER_ID:
+        claimed_users_db[user_id] = {"key": key_code, "claimed_at": used_at_str}
+        save_claimed_users(claimed_users_db)
 
     # Calcular expiración de la suscripción
     now = datetime.now()
@@ -751,7 +819,7 @@ async def handle_document_upload(update: Update, context: ContextTypes.DEFAULT_T
     await update.message.reply_text(message, parse_mode="HTML")
 
 async def cmd_revocar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != 8728554448:
+    if update.effective_user.id != ADMIN_USER_ID:
         return
 
     if not context.args:
@@ -780,19 +848,26 @@ async def cmd_revocar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if revoked_count > 0:
         save_keys(keys_db)
 
+    claimed_removed = False
+    if target_id in claimed_users_db:
+        del claimed_users_db[target_id]
+        save_claimed_users(claimed_users_db)
+        claimed_removed = True
+
     sub_removed = False
     if target_id in user_active_subscriptions:
         del user_active_subscriptions[target_id]
         save_subscriptions(user_active_subscriptions)
         sub_removed = True
 
-    if revoked_count > 0 or sub_removed:
+    if revoked_count > 0 or sub_removed or claimed_removed:
         await update.message.reply_text(
             f"🚫 <b>Acceso Revocado Correctamente</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"Telegram ID: <code>{target_id}</code>\n"
             f"Keys restablecidas: <b>{revoked_count}</b>\n"
-            f"Suscripción activa eliminada: <b>Sí</b>",
+            f"Candado de 1 key liberado: <b>{'Sí' if claimed_removed else 'No'}</b>\n"
+            f"Suscripción activa eliminada: <b>{'Sí' if sub_removed else 'No'}</b>",
             parse_mode="HTML"
         )
     else:
@@ -1057,6 +1132,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("genkey", cmd_genkey))
     app.add_handler(CommandHandler("llaves", cmd_llaves))
     app.add_handler(CommandHandler("claim", claim_command))
+    app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("limpiar", cmd_limpiar_stock))
     app.add_handler(CommandHandler("revocar", cmd_revocar))
     app.add_handler(CommandHandler("testlog", cmd_testlog))
@@ -1077,5 +1153,5 @@ if __name__ == "__main__":
     app.add_handler(CallbackQueryHandler(verify_callback, pattern="^verify_join$"))
     app.add_handler(CallbackQueryHandler(menu_callbacks, pattern="^(menu_|set_lang_|back_to_menu|country_)"))
     
-    print("🤖 Bot corriendo al 100% con colores en botones, cookie .txt, canal actualizado y difusión activa...")
+    print("🤖 Bot corriendo al 100% con /stats, candado de 1 key por usuario, colores y difusión...")
     app.run_polling()
