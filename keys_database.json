@@ -1,0 +1,20 @@
+{
+    "NK-606648802-1D": {
+        "days": 1,
+        "used": false,
+        "used_by": null,
+        "created_at": "2026-11-11 18:41"
+    },
+    "NK-355360744-1D": {
+        "days": 1,
+        "used": true,
+        "used_by": "Ni_olas8",
+        "created_at": "2026-11-11 19:39"
+    },
+    "NK-749280969-1D": {
+        "days": 1,
+        "used": true,
+        "used_by": "Zzzz_0400",
+        "created_at": "2026-11-11 19:41"
+    }
+}
